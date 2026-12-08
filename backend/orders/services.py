@@ -1,32 +1,67 @@
 import logging
+import re
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
-from django.core.mail import send_mail
+from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
 from django.utils import timezone
-from .tokens import make_order_token
-from django.utils.html import linebreaks, urlize
-
+from django.utils.html import escape, linebreaks, urlize
 
 from .models import Order
+from .tokens import make_order_token
 
 logger = logging.getLogger(__name__)
 
 
-# 2) replace _send (adds an HTML copy with clickable links; Brevo's API docs list an HTML body as a requirement, so send both)
-def _send(subject, message, to):
-    try:
-        html = linebreaks(urlize(message, autoescape=True), autoescape=False)
-        send_mail(
-            subject=subject,
-            message=message,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            recipient_list=[to] if isinstance(to, str) else to,
-            html_message=html,
-            fail_silently=False,
+# ═══════════════════════════════════════════════════════════════════
+# Sending: plain text + a branded HTML copy
+# ═══════════════════════════════════════════════════════════════════
+
+# Lines made only of capitals (e.g. "YOUR ORDER") become bold purple headings in the HTML copy
+_HEADING = re.compile(r"^([A-Z][A-Z0-9 ?-]{2,})$", re.MULTILINE)
+
+
+def _html(message, cta=None):
+    body = urlize(message, autoescape=True)
+    body = _HEADING.sub(
+        r'<strong style="color:#A656A6;letter-spacing:0.5px">\1</strong>', body
+    )
+    body = linebreaks(body, autoescape=False)
+
+    button = ""
+    if cta:
+        label, url = cta
+        button = (
+            '<p style="margin:28px 0">'
+            f'<a href="{escape(url)}" style="background:#A656A6;color:#ffffff;padding:12px 24px;'
+            'border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">'
+            f"{escape(label)}</a></p>"
         )
+
+    return (
+        '<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;'
+        'margin:0 auto;color:#333;line-height:1.6">'
+        '<h2 style="color:#A656A6;margin:0 0 4px">Smiles Culture</h2>'
+        '<hr style="border:none;border-top:2px solid #A656A6;margin:0 0 20px">'
+        f"{body}{button}</div>"
+    )
+
+
+def _send(subject, message, to, *, cta=None, reply_to=None):
+    """Never raises: an email problem must not undo a payment."""
+    try:
+        recipients = [to] if isinstance(to, str) else list(to)
+        email = EmailMultiAlternatives(
+            subject=subject,
+            body=message,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            to=recipients,
+            reply_to=reply_to,
+        )
+        email.attach_alternative(_html(message, cta), "text/html")
+        email.send(fail_silently=False)
     except Exception:
         logger.exception("Failed to send email '%s' to %s", subject, to)
 
@@ -49,11 +84,9 @@ def _date(value) -> str:
 
 def ensure_payment_terms(order: Order, purpose: str) -> Decimal:
     """
-    Return the amount to charge for `purpose` ("order" | "deposit" | "balance").
-    Deposit/balance are saved on the order the first time they're needed.
-    If the owner already set them (set_production_timeframe), we keep them.
-    Whole shillings only: STK Push can't take cents, so what we store is
-    exactly what we charge.
+    Return the amount to charge for `purpose` ("order" | "deposit" | "balance"),
+    saving deposit/balance on the order the first time they're needed.
+    Whole shillings only: STK Push can't take cents.
     """
     if purpose == "order":
         return order.total.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
@@ -122,7 +155,7 @@ def set_production_timeframe(order: Order, days: int, note: str = "") -> None:
     if order.status != Order.Status.AWAITING_TIMEFRAME:
         raise ValueError("This order isn't awaiting a timeframe.")
 
-    today = timezone.now().date()
+    today = timezone.localdate()
     order.estimated_days = days
     order.production_start_date = today
     order.target_completion_date = today + timedelta(days=days)
@@ -150,13 +183,11 @@ def set_production_timeframe(order: Order, days: int, note: str = "") -> None:
     _notify_customer_timeframe_and_deposit(order)
 
 
-
 # ═══════════════════════════════════════════════════════════════════
 # Deposit paid → start production
 # ═══════════════════════════════════════════════════════════════════
 
 def handle_deposit_paid(order: Order, amount: Decimal) -> None:
-       # Made-to-order orders start in AWAITING_DEPOSIT, so PENDING is no longer allowed here
     if order.status != Order.Status.AWAITING_DEPOSIT:
         logger.warning("Deposit paid on order %s but status=%s", order.id, order.status)
         return
@@ -169,6 +200,14 @@ def handle_deposit_paid(order: Order, amount: Decimal) -> None:
         order.deposit_amount = amount
     if order.balance_amount is None:
         order.balance_amount = max(order.total - amount, Decimal("0"))
+
+    # Promise a date only if the designer hasn't set one AND a default is configured
+    default_days = getattr(settings, "DEFAULT_PRODUCTION_DAYS", 0)
+    if order.target_completion_date is None and default_days > 0:
+        today = timezone.localdate()
+        order.estimated_days = default_days
+        order.production_start_date = today
+        order.target_completion_date = today + timedelta(days=default_days)
 
     order.deposit_paid_at = timezone.now()
     order.status = Order.Status.IN_PRODUCTION
@@ -217,120 +256,344 @@ def handle_balance_paid(order: Order, amount: Decimal) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Emails
+# Email building blocks
 # ═══════════════════════════════════════════════════════════════════
 
 def _owner_email():
     return getattr(settings, "OWNER_EMAIL", "") or settings.DEFAULT_FROM_EMAIL
 
+
+def _reply_to():
+    """Customers' replies should reach the designer, not a no-reply address."""
+    owner = getattr(settings, "OWNER_EMAIL", "")
+    return [owner] if owner else None
+
+
+def _order_url(order, path=""):
+    return f"{settings.FRONTEND_URL}/orders/{make_order_token(order)}{path}"
+
+
+def _admin_url(order):
+    return f"{settings.BACKEND_URL}/admin/orders/order/{order.id}/change/"
+
+
+def _compose(*sections):
+    return "\n\n".join(s for s in sections if s)
+
+
+def _section(title, body):
+    return f"{title}\n{body}" if body else ""
+
+
+def _greeting(order):
+    name = (order.name or "").strip()
+    return f"Hi {name.split()[0]}," if name else "Hello,"
+
+
+def _contact_line():
+    whatsapp = getattr(settings, "SHOP_WHATSAPP", "")
+    if whatsapp:
+        return f"Questions? WhatsApp us: https://wa.me/{whatsapp}"
+    if getattr(settings, "OWNER_EMAIL", ""):
+        return "Questions? Just reply to this email."
+    return ""
+
+
+def _items_text(order):
+    lines = []
+    for item in order.items.select_related("product"):
+        tag = " (made to order)" if item.was_out_of_stock_at_purchase else ""
+        lines.append(
+            f"• {item.product.name} × {item.quantity} — KES {_kes(item.line_total)}{tag}"
+        )
+    return "\n".join(lines)
+
+
+def _item_summary(order):
+    """Short product label for subject lines: 'Custom Scrunchie' or 'Custom Scrunchie +2 more'."""
+    names = [i.product.name for i in order.items.select_related("product")]
+    if not names:
+        return ""
+    return names[0] if len(names) == 1 else f"{names[0]} +{len(names) - 1} more"
+
+
+_RECEIPT_LABELS = {
+    "order": "M-Pesa receipt",
+    "deposit": "M-Pesa receipt (deposit)",
+    "balance": "M-Pesa receipt (balance)",
+}
+
+
+def _receipt_line(order, purpose):
+    txn = (
+        order.mpesa_transactions.filter(status="success", purpose=purpose)
+        .order_by("-created_at")
+        .first()
+    )
+    if txn and txn.mpesa_receipt:
+        return f"{_RECEIPT_LABELS[purpose]}: {txn.mpesa_receipt}"
+    return ""
+
+
+def _payment_block(order, *receipt_purposes):
+    lines = [f"Order total: KES {_kes(order.total)}"]
+    if order.deposit_amount is not None:
+        paid = " (paid)" if order.deposit_paid_at else ""
+        lines.append(f"Deposit: KES {_kes(order.deposit_amount)}{paid}")
+    if order.balance_amount is not None:
+        paid = " (paid)" if order.balance_paid_at else ""
+        lines.append(f"Balance: KES {_kes(order.balance_amount)}{paid}")
+    lines += [_receipt_line(order, p) for p in receipt_purposes]
+    return "\n".join(line for line in lines if line)
+
+
+def _when_text(order):
+    if order.target_completion_date:
+        lines = []
+        if order.estimated_days:
+            lines.append(f"Estimated production time: {order.estimated_days} days")
+        lines.append(f"Estimated completion: {_date(order.target_completion_date)}")
+        return "\n".join(lines)
+    return "Estimated completion: we'll confirm the date shortly."
+
+
+def _customer_block(order):
+    """Who to contact and where to deliver (for the owner)."""
+    rows = [
+        ("Customer", order.name),
+        ("Phone", order.phone if order.phone != "PENDING" else None),
+        ("Email", order.email),
+        ("Delivery area", order.area),
+    ]
+    return "\n".join(f"{label}: {value}" for label, value in rows if value)
+
+
+def _designer_note(order):
+    if order.owner_note_to_customer:
+        return f"Note from our designer:\n{order.owner_note_to_customer}"
+    return ""
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Emails to the designer
+# ═══════════════════════════════════════════════════════════════════
+
 def _notify_owner_needs_timeframe(order, items):
-    lines = "\n".join(f"  - {i.product.name} x{i.quantity}" for i in items)
+    lines = "\n".join(
+        f"• {i.product.name} × {i.quantity} — KES {_kes(i.line_total)}" for i in items
+    )
+    body = _compose(
+        f"Order #{order.id} is paid, but some items are out of stock. Please set a production timeframe.",
+        _section("OUT-OF-STOCK ITEMS", lines),
+        _section("PAYMENT", _payment_block(order, "order")),
+        _section("CUSTOMER", _customer_block(order)),
+    )
     _send(
         f"[ACTION] Order #{order.id} — set production timeframe",
-        f"Order #{order.id} from {order.phone} ({order.email or 'no email'}) "
-        f"has out-of-stock items:\n\n{lines}\n\n"
-        f"Admin: {settings.BACKEND_URL}/admin/orders/order/{order.id}/change/",
+        body,
         _owner_email(),
+        cta=("Open order in admin", _admin_url(order)),
     )
 
+
+def _notify_owner_deposit_paid(order):
+    body = _compose(
+        f"Deposit received for order #{order.id}. Start production.",
+        _section("ITEMS", _items_text(order)),
+        _section("PAYMENT", _payment_block(order, "deposit")),
+        _section("TIMELINE", _when_text(order)),
+        _section("CUSTOMER", _customer_block(order)),
+    )
+    _send(
+        f"[DEPOSIT PAID] Order #{order.id} — {_item_summary(order)}",
+        body,
+        _owner_email(),
+        cta=("Open order in admin", _admin_url(order)),
+    )
+
+
+def _notify_owner_balance_paid(order):
+    body = _compose(
+        f"Balance received for order #{order.id}. Ship it.",
+        _section("ITEMS", _items_text(order)),
+        _section("PAYMENT", _payment_block(order, "deposit", "balance")),
+        _section("SHIP TO", _customer_block(order)),
+    )
+    _send(
+        f"[BALANCE PAID] Order #{order.id} — {_item_summary(order)} — ready to ship",
+        body,
+        _owner_email(),
+        cta=("Open order in admin", _admin_url(order)),
+    )
+
+
+def _notify_owner_new_order(order):
+    body = _compose(
+        f"New order #{order.id}. All items are in stock.",
+        _section("ITEMS", _items_text(order)),
+        _section("PAYMENT", _payment_block(order, "order")),
+        _section("SHIP TO", _customer_block(order)),
+    )
+    _send(
+        f"[NEW ORDER] #{order.id} — {_item_summary(order)}",
+        body,
+        _owner_email(),
+        cta=("Open order in admin", _admin_url(order)),
+    )
+
+
+def _notify_owner_underpaid(order, amount, expected):
+    body = _compose(
+        f"Order #{order.id} received KES {_kes(amount)} but expected KES {_kes(expected)}.",
+        _section("ITEMS", _items_text(order)),
+        _section("CUSTOMER", _customer_block(order)),
+    )
+    _send(
+        f"[UNDERPAID] Order #{order.id}",
+        body,
+        _owner_email(),
+        cta=("Open order in admin", _admin_url(order)),
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Emails to the customer (only if they gave an email address)
+# ═══════════════════════════════════════════════════════════════════
 
 def _notify_customer_pending_timeframe(order):
     if not order.email:
         return
+    url = _order_url(order)
+    body = _compose(
+        f"{_greeting(order)}\n\nThanks for your order! Some items are made to order, so our "
+        "designer will email you a timeframe and a deposit request shortly.",
+        _section("YOUR ORDER", _items_text(order)),
+        f"Track your order any time:\n{url}",
+        _contact_line(),
+    )
     _send(
         f"Order #{order.id} received — designer will confirm shortly",
-        "Thanks for your order! Some items are made to order. "
-        "Our designer will email you a timeframe and deposit request shortly.",
+        body,
         order.email,
+        cta=("Track my order", url),
+        reply_to=_reply_to(),
     )
 
 
 def _notify_customer_timeframe_and_deposit(order):
     if not order.email:
         return
-    note = f"\n\nNote from our designer:\n{order.owner_note_to_customer}" \
-        if order.owner_note_to_customer else ""
+    pay_url = _order_url(order, "/pay")
+    body = _compose(
+        f"{_greeting(order)}\n\nYour made-to-order piece is scheduled.",
+        _section("YOUR ORDER", _items_text(order)),
+        _section("WHEN WILL IT BE READY?", _when_text(order)),
+        _section(
+            "PAYMENT",
+            f"Deposit due ({order.deposit_percentage}%): KES {_kes(order.deposit_amount)}\n"
+            f"Balance on completion: KES {_kes(order.balance_amount)}",
+        ),
+        _designer_note(order),
+        f"Pay your deposit here:\n{pay_url}",
+        _contact_line(),
+    )
     _send(
         f"Order #{order.id}: timeframe + deposit required",
-        f"Your made-to-order piece is scheduled.\n\n"
-        f"Estimated production: {order.estimated_days} days\n"
-        f"Target completion: {_date(order.target_completion_date)}\n\n"
-        f"Deposit due ({order.deposit_percentage}%): KES {_kes(order.deposit_amount)}\n"
-        f"Balance on completion: KES {_kes(order.balance_amount)}\n\n"
-        f"Pay deposit: {settings.FRONTEND_URL}/orders/{make_order_token(order)}/pay?purpose=deposit"
-        f"{note}",
+        body,
         order.email,
-    )
-
-
-def _notify_owner_deposit_paid(order):
-    _send(
-        f"[DEPOSIT PAID] Order #{order.id}",
-        f"Deposit KES {_kes(order.deposit_amount)} received. Start production.",
-        _owner_email(),
+        cta=("Pay deposit", pay_url),
+        reply_to=_reply_to(),
     )
 
 
 def _notify_customer_in_production(order):
     if not order.email:
         return
+    url = _order_url(order)
+    body = _compose(
+        f"{_greeting(order)}\n\nThank you! We've received your deposit and started making your order.",
+        _section("YOUR ORDER", _items_text(order)),
+        _section("PAYMENT", _payment_block(order, "deposit")),
+        _section("WHEN WILL IT BE READY?", _when_text(order)),
+        _designer_note(order),
+        _section(
+            "WHAT HAPPENS NEXT",
+            "1. We make your piece.\n"
+            "2. When it's ready we'll email you so you can pay the balance.\n"
+            "3. Once the balance is paid, we ship it.",
+        ),
+        f"Track your order any time:\n{url}",
+        _contact_line(),
+    )
     _send(
         f"Order #{order.id} is in production ✂️",
-        f"Deposit received! Target completion: {_date(order.target_completion_date)}.",
+        body,
         order.email,
+        cta=("Track my order", url),
+        reply_to=_reply_to(),
     )
 
 
 def _notify_customer_balance_due(order):
     if not order.email:
         return
+    pay_url = _order_url(order, "/pay")
+    body = _compose(
+        f"{_greeting(order)}\n\nGreat news: your piece is finished! 🎉",
+        _section("YOUR ORDER", _items_text(order)),
+        _section("PAYMENT", _payment_block(order, "deposit")),
+        f"Please pay the balance of KES {_kes(order.balance_amount)} and we'll ship your order"
+        + (f" to {order.area}." if order.area else "."),
+        f"Pay the balance here:\n{pay_url}",
+        _contact_line(),
+    )
     _send(
         f"Order #{order.id} is ready — balance due",
-        f"Your piece is finished. Pay KES {_kes(order.balance_amount)} to ship.\n\n"
-        f"Pay balance: {settings.FRONTEND_URL}/orders/{make_order_token(order)}/pay?purpose=balance",
+        body,
         order.email,
-    )
-
-
-def _notify_owner_balance_paid(order):
-    _send(
-        f"[BALANCE PAID] Order #{order.id} — ready to ship",
-        f"Balance KES {_kes(order.balance_amount)} received. Ship order #{order.id}.",
-        _owner_email(),
+        cta=("Pay balance", pay_url),
+        reply_to=_reply_to(),
     )
 
 
 def _notify_customer_shipped(order):
     if not order.email:
         return
+    url = _order_url(order)
+    body = _compose(
+        f"{_greeting(order)}\n\nYour order is on its way! 🚚",
+        _section("YOUR ORDER", _items_text(order)),
+        _section("DELIVERY", f"Delivery area: {order.area}" if order.area else ""),
+        _section("PAYMENT", _payment_block(order, "deposit", "balance")),
+        f"Thank you for shopping with Smiles Culture. Your order page:\n{url}",
+        _contact_line(),
+    )
     _send(
         f"Order #{order.id} has shipped 🚚",
-        "Your order is on its way!",
+        body,
         order.email,
-    )
-
-
-def _notify_owner_new_order(order):
-    _send(
-        f"[NEW ORDER] #{order.id} — {order.phone}",
-        f"All items in stock. Total KES {_kes(order.total)}.",
-        _owner_email(),
+        cta=("View my order", url),
+        reply_to=_reply_to(),
     )
 
 
 def _notify_customer_order_confirmed(order):
     if not order.email:
         return
+    url = _order_url(order)
+    body = _compose(
+        f"{_greeting(order)}\n\nThank you! Your payment is confirmed.",
+        _section("YOUR ORDER", _items_text(order)),
+        _section("PAYMENT", _payment_block(order, "order")),
+        _section("DELIVERY", f"Delivery area: {order.area}" if order.area else ""),
+        "We'll email you when it ships.",
+        f"Track your order any time:\n{url}",
+        _contact_line(),
+    )
     _send(
         f"Order #{order.id} confirmed",
-        "Thanks! We'll notify you when it ships.",
+        body,
         order.email,
+        cta=("Track my order", url),
+        reply_to=_reply_to(),
     )
-
-
-def _notify_owner_underpaid(order, amount, expected):
-    _send(
-        f"[UNDERPAID] Order #{order.id}",
-        f"Received KES {_kes(amount)}. Expected KES {_kes(expected)}.",
-        _owner_email(),
-    ) 

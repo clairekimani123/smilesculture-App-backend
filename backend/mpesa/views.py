@@ -1,7 +1,10 @@
 import logging
+import re
 from decimal import Decimal
 
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -36,6 +39,20 @@ PURPOSE_BY_STATUS = {
 }
 
 
+def normalize_phone(raw):
+    """Return 2547XXXXXXXX / 2541XXXXXXXX, or None if the number isn't valid."""
+    d = re.sub(r"\D", "", str(raw or ""))
+    if len(d) == 10 and d[0] == "0":
+        d = "254" + d[1:]
+    elif len(d) == 9 and d[0] in "71":
+        d = "254" + d
+    return d if re.fullmatch(r"254[17]\d{8}", d) else None
+
+
+def _clean(value):
+    return (value or "").strip()
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def initiate_payment(request, token):
@@ -51,11 +68,46 @@ def initiate_payment(request, token):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    phone = request.data.get("phone") or order.phone
+    # --- Contact details: use what the form sent, fall back to what's on the order ---
+    existing_phone = order.phone if order.phone != "PENDING" else ""
+    phone = normalize_phone(request.data.get("phone") or existing_phone)
+    if phone is None:
+        return Response(
+            {"detail": "Enter a valid M-Pesa number, e.g. 0712345678."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
-    if order.phone == "PENDING" and phone != "PENDING":
-        order.phone = phone
-        order.save(update_fields=["phone"])
+    email = _clean(request.data.get("email")) or _clean(order.email)
+    name = _clean(request.data.get("name")) or _clean(order.name)
+    area = _clean(request.data.get("area")) or _clean(order.area)
+
+    if not email:
+        return Response(
+            {"detail": "Enter your email so we can send you updates."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    try:
+        validate_email(email)
+    except ValidationError:
+        return Response(
+            {"detail": "Enter a valid email address."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if not area:
+        return Response(
+            {"detail": "Enter where we should deliver your order."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    # Save them on the order so every later email (timeframe, production,
+    # balance due, shipped) has what it needs.
+    updates = []
+    for field, value in (("phone", phone), ("email", email), ("name", name), ("area", area)):
+        if value and getattr(order, field) != value:
+            setattr(order, field, value)
+            updates.append(field)
+    if updates:
+        order.save(update_fields=updates + ["updated_at"])
 
     # Calculates AND saves deposit/balance the first time they're needed
     amount = ensure_payment_terms(order, purpose)

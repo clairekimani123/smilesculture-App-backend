@@ -189,3 +189,9 @@ if os.getenv("BREVO_API_KEY"):
 else:
     # Local dev: emails are printed in the runserver terminal
     EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+
+
+# Days a made-to-order piece takes. Used when the designer hasn't set a date. 0 = don't promise a date.
+DEFAULT_PRODUCTION_DAYS = int(os.getenv("DEFAULT_PRODUCTION_DAYS", "0"))
+# Optional: the shop's WhatsApp number in 254 format, shown in customer emails
+SHOP_WHATSAPP = os.getenv("SHOP_WHATSAPP", "")
