@@ -192,6 +192,6 @@ else:
 
 
 # Days a made-to-order piece takes. Used when the designer hasn't set a date. 0 = don't promise a date.
-DEFAULT_PRODUCTION_DAYS = int(os.getenv("DEFAULT_PRODUCTION_DAYS", "0"))
+DEFAULT_PRODUCTION_DAYS = int(os.getenv("DEFAULT_PRODUCTION_DAYS", "10"))
 # Optional: the shop's WhatsApp number in 254 format, shown in customer emails
 SHOP_WHATSAPP = os.getenv("SHOP_WHATSAPP", "")

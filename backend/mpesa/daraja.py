@@ -33,7 +33,7 @@ def get_access_token(force_refresh: bool = False) -> str:
         f"{_base_url()}/oauth/v1/generate",
         params={"grant_type": "client_credentials"},
         auth=(settings.MPESA_CONSUMER_KEY, settings.MPESA_CONSUMER_SECRET),
-        timeout=10,
+        timeout=15,
     )
     r.raise_for_status()
     data = r.json()
